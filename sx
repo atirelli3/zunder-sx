@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+# @zunder.name   SearXNG
+# @zunder.prefix sx
+# @zunder.glyph  
+# @zunder.help sx <query> — SearXNG search (Enter shows the results)
+import json, sys, urllib.error, urllib.parse, urllib.request
+
+BASE = "http://127.0.0.1:8888"
+MAX_RESULTS = 25  # the list itself scrolls; this just bounds how many rows SearXNG's results can fill
+
+
+def fetch_results(term):
+    # broad on purpose: this function's one job is to never raise, always (results, err)
+    url = f"{BASE}/search?format=json&q={urllib.parse.quote(term)}"
+    try:
+        data = json.load(urllib.request.urlopen(url, timeout=10))
+    except Exception as e:
+        return [], str(e)
+    if not isinstance(data, dict) or not isinstance(data.get("results", []), list):
+        return [], "SearXNG returned an unexpected response shape"
+    return data.get("results", []), ""
+
+
+def result_row(r):
+    url = r["url"]
+    return {"title": r.get("title", url), "hint": url, "action": {"open": url}}
+
+
+def build_rows(results):
+    valid = [r for r in results if isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"]]
+    return [result_row(r) for r in valid[:MAX_RESULTS]]
+
+
+def main(argv):
+    q = argv[0].strip() if argv else ""
+    if not q:
+        return print(json.dumps({"title": "SearXNG", "subtitle": "Type a query to search the web"}))
+    if not q.endswith("!"):
+        print(json.dumps({"title": f"Search: {q}", "subtitle": "Enter shows results here", "action": {"fill": f"sx {q}!"}}))
+        print(json.dumps({"title": f"Open in browser: {q}", "action": {"open": f"{BASE}/search?q={urllib.parse.quote(q)}"}}))
+        return
+    results, err = fetch_results(q[:-1].strip())
+    if err:
+        return print(json.dumps({"title": "SearXNG unavailable", "subtitle": err, "action": {"fill": f"sx {q}"}}))
+    for row in build_rows(results):
+        print(json.dumps(row))
+
+
+def selftest():
+    import contextlib, io
+
+    for empty_argv in ([], [""], ["  "]):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            main(empty_argv)
+        lines = buf.getvalue().splitlines()
+        assert len(lines) == 1, "an empty query shows one helpful hint row, not silence"
+        assert json.loads(lines[0]) == {"title": "SearXNG", "subtitle": "Type a query to search the web"}
+
+    sample = {"title": "Example", "url": "https://example.test/page", "content": "a snippet"}
+    row = result_row(sample)
+    assert row == {"title": "Example", "hint": "https://example.test/page", "action": {"open": "https://example.test/page"}}
+    assert "subtitle" not in row and "preview" not in row and "image" not in row, "single-panel: no side preview column"
+    row2 = result_row({"url": "https://example.test/notitle"})
+    assert row2["title"] == "https://example.test/notitle", "a missing title falls back to the URL"
+
+    many = [{"title": f"r{i}", "url": f"https://example.test/{i}"} for i in range(MAX_RESULTS + 5)]
+    assert len(build_rows(many)) == MAX_RESULTS, f"never more than {MAX_RESULTS} rows, even with more real results than that"
+    assert [r["title"] for r in build_rows(many)] == [f"r{i}" for i in range(MAX_RESULTS)]
+
+    missing_url = [{"title": "no url here"}, {"title": "has one", "url": "https://example.test/ok"}]
+    assert [r["title"] for r in build_rows(missing_url)] == ["has one"], "a malformed entry is skipped, not a crash"
+    assert build_rows([None, 42, "x", {"url": None}, {"url": ""}, {"url": 7}]) == [], "non-dict entries and a null/empty/non-string url never crash or produce a broken row"
+
+    skewed = [{"title": "bad1"}, {"title": "bad2"}] + [{"title": f"r{i}", "url": f"https://example.test/{i}"} for i in range(MAX_RESULTS + 1)]
+    got = build_rows(skewed)
+    assert len(got) == MAX_RESULTS, f"invalid entries are filtered BEFORE the {MAX_RESULTS}-cap, never counted against the budget"
+    assert [r["title"] for r in got] == [f"r{i}" for i in range(MAX_RESULTS)]
+
+    real_urlopen = urllib.request.urlopen
+    try:
+        def refused(*a, **k):
+            raise urllib.error.URLError("connection refused")
+
+        urllib.request.urlopen = refused
+        results, err = fetch_results("x")
+        assert results == [] and "connection refused" in err, "a down SearXNG is reported, not an uncaught crash"
+
+        class FakeResp:
+            def __init__(self, body):
+                self.body = body
+
+            def read(self):
+                return self.body
+
+        urllib.request.urlopen = lambda *a, **k: FakeResp(b"not json")
+        results, err = fetch_results("x")
+        assert results == [] and err, "a non-JSON response is reported, not an uncaught crash"
+
+        urllib.request.urlopen = lambda *a, **k: FakeResp(b"[]")
+        results, err = fetch_results("x")
+        assert results == [] and err, "valid JSON that isn't an object is reported, not treated as success"
+
+        urllib.request.urlopen = lambda *a, **k: FakeResp(b'{"results": "not a list"}')
+        results, err = fetch_results("x")
+        assert results == [] and err, "a results field that isn't a list is reported, not handed to build_rows raw"
+
+        def truncated(*a, **k):
+            raise ValueError("a decode/parse error that is neither URLError nor OSError")
+
+        urllib.request.urlopen = truncated
+        results, err = fetch_results("x")
+        assert results == [] and err, "any unexpected exception is caught, never an uncaught crash"
+    finally:
+        urllib.request.urlopen = real_urlopen
+    print("selftest ok")
+
+
+if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
+    selftest()
+else:
+    main(sys.argv[1:])
